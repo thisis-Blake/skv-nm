@@ -1,0 +1,2098 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2321b6fb7..645a9c87a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -145,6 +145,7 @@ option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
+ option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
+ option(LLAMA_SUBPROCESS "llama-common: use subprocess, required by server tools and server router mode" ${LLAMA_SUBPROCESS_DEFAULT})
+ option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured output in common utils" OFF)
++set(LLAMA_SKV_DIR "" CACHE PATH "llama: path to packages/skv-engine for SKV sparse memory integration")
+ 
+ 
+ # Required for relocatable CMake package
+diff --git a/include/llama.h b/include/llama.h
+index a827f525c..aa5be5a1e 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -784,6 +784,81 @@ extern "C" {
+                          int32_t   il_start,
+                          int32_t   il_end);
+ 
++    //
++    // Sparse Key-Value (SKV) external memory adapter
++    //
++
++    enum llama_skv_hook_point {
++        LLAMA_SKV_HOOK_L_OUT  = 0, // post-layer residual (l_out-{il}, 32v1 default)
++        LLAMA_SKV_HOOK_MLP_IO = 1, // MLP input query (ffn_norm-{il}) + MLP output inject (ffn_out-{il})
++    };
++
++    struct llama_skv_shard;
++
++    struct llama_skv_config {
++        const char * shard_path;       // path to .skv shard file (NULL to detach/disable)
++        const char * aux_path;         // optional path to .skvaux sidecar (centers, RelGate)
++        const char * recal_path;       // optional path to .skvrecal quant recalibration file
++        const char * preset;           // "fast", "balanced", "strict", "exact" (NULL -> "fast")
++        int32_t      hook_point;       // enum llama_skv_hook_point (0 = L_OUT, 1 = MLP_IO)
++        int32_t      ent_layer_start;  // first entity-gate layer (inclusive, < 0 disables stage 1)
++        int32_t      ent_layer_end;    // last entity-gate layer (inclusive)
++        int32_t      rel_layer;        // relation-gate layer (< 0 -> all relations open)
++        int32_t      mem_layer_start;  // first memory injection layer (inclusive)
++        int32_t      mem_layer_end;    // last memory injection layer (inclusive)
++        int32_t      top_k_entities;   // session top-k entities (1..8, <= 0 -> 1)
++        int32_t      skv_nthreads;     // threads for skv_step (<= 1 -> 1)
++        int32_t      mode;             // 0 = TOPK_TAU, 1 = SIC (-1 -> SIC)
++        int32_t      k_read;           // top-k / SIC steps per layer (<= 0 -> 3)
++        int32_t      route_mode;       // 0 = THRESH, 1 = TOPK (-1 -> TOPK)
++        int32_t      route_latest;     // 0 = running max, 1 = latest (-1 -> 0)
++        int32_t      rel_mode;         // 0 = OFF, 1 = INSTANT, 2 = ARGMAX (-1 -> ARGMAX)
++        int32_t      veto_flags;       // SKV_VETO_* bitmask
++        float        tau;              // stage 3 score threshold
++        float        tau_e;            // stage 1 entity score threshold
++        float        tau_c1;           // coarse IVF gate (<= -2 -> off)
++        float        tau_r;            // relation threshold
++        float        tau_ood;          // ARGMAX OOD floor
++        float        rel_margin;       // ARGMAX margin
++        float        res_max;          // ARGMAX residual max (>= 1 -> off)
++        float        ent_margin;       // v2 U1 entity margin (<= 0 -> off)
++        float        dec_margin;       // v2 AutoDecoy margin
++        bool         normalize_ent;    // L2-normalize each entity-gate slice (/ sqrt(G))
++        bool         normalize_mid;    // L2-normalize each memory-layer residual query
++        bool         decode_lock_entity; // lock entity at prefill; skip L_ent during T=1 decode
++        bool         verify_shard;     // verify XXH64 checksums at shard open
++    };
++
++    struct llama_skv_stats {
++        uint64_t total_steps;
++        uint64_t total_fired;
++        uint64_t total_ns_stage1;
++        uint64_t total_ns_stage2;
++        uint64_t total_ns_stage3;
++        uint64_t total_ns_hook;
++        uint64_t total_bytes_d2h;
++        uint64_t total_bytes_h2d;
++        uint64_t total_cb_skips;
++        uint64_t total_cb_syncs;
++        int64_t  last_route_ent;
++        double   last_route_score;
++        int64_t  last_rel_best;
++        int64_t  last_rel_open;
++        int64_t  last_n_fired;
++    };
++
++    LLAMA_API struct llama_skv_config  llama_skv_default_config(void);
++    LLAMA_API struct llama_skv_shard * llama_skv_shard_load(const struct llama_model * model, const struct llama_skv_config * cfg);
++    LLAMA_API void                     llama_skv_shard_free(struct llama_skv_shard * shard);
++    LLAMA_API int32_t                  llama_set_adapter_skv(struct llama_context * ctx, const struct llama_skv_config * cfg);
++    LLAMA_API int32_t                  llama_set_adapter_skv_shard(struct llama_context * ctx, struct llama_skv_shard * shard);
++    LLAMA_API int32_t                  llama_skv_set_allowed_entities(struct llama_context * ctx, const int64_t * ent_ids, int32_t n_allowed, bool enforce);
++    LLAMA_API int32_t                  llama_skv_set_recal(struct llama_context * ctx, const char * recal_path);
++    LLAMA_API void                     llama_skv_reset_session(struct llama_context * ctx);
++    LLAMA_API int32_t                  llama_skv_begin_turn(struct llama_context * ctx, bool carry_if_empty);
++    LLAMA_API int32_t                  llama_skv_get_stats(const struct llama_context * ctx, struct llama_skv_stats * out);
++    LLAMA_API void                     llama_skv_reset_stats(struct llama_context * ctx);
++
+     //
+     // Memory
+     //
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1638cd8db..ddb25e3a3 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -39,6 +39,7 @@ set(LLAMA_CORE_SOURCES
+     llama-model.cpp
+     llama-quant.cpp
+     llama-sampler.cpp
++    llama-skv.cpp
+     llama-vocab.cpp
+     llama-vocab-regex.cpp
+     unicode-data.cpp
+@@ -73,6 +74,22 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+ find_package(Threads REQUIRED)
+ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+ 
++if (LLAMA_SKV_DIR)
++    add_library(skv_engine STATIC "${LLAMA_SKV_DIR}/src/skv_engine.c")
++    target_include_directories(skv_engine PUBLIC "${LLAMA_SKV_DIR}/include" PRIVATE "${LLAMA_SKV_DIR}/src")
++    target_compile_features(skv_engine PRIVATE c_std_99)
++    target_compile_options(skv_engine PRIVATE -O3 -march=native -ffp-contract=off -fPIC)
++    find_package(OpenMP COMPONENTS C)
++    if (OpenMP_C_FOUND)
++        target_link_libraries(skv_engine PUBLIC OpenMP::OpenMP_C m Threads::Threads)
++    else()
++        target_compile_options(skv_engine PRIVATE -Wno-unknown-pragmas)
++        target_link_libraries(skv_engine PUBLIC m Threads::Threads)
++    endif()
++    target_compile_definitions(llama PRIVATE LLAMA_USE_SKV)
++    target_link_libraries(llama PRIVATE skv_engine)
++endif()
++
+ if (BUILD_SHARED_LIBS)
+     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e8300fe6f..5283c83bc 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -173,6 +173,7 @@ llama_context::llama_context(
+               llama_context_params params) :
+     model(model),
+     cvec(std::make_unique<llama_adapter_cvec>()),
++    skv(std::make_unique<llama_adapter_skv>()),
+     loras(std::make_unique<llama_adapter_loras>()),
+     // MTP uses the embd input for the hidden state
+     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
+@@ -2118,6 +2119,58 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
++bool llama_context::set_adapter_skv(const llama_skv_config * cfg) {
++    const uint64_t prev_gen = skv->generation();
++    const bool has_gpu = (backends.size() > 1 || (backends.size() == 1 && backends[0].get() != backend_cpu));
++    ggml_backend_buffer_type_t host_buft = has_gpu ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[0].get())) : nullptr;
++    skv->set_backend_info(has_gpu, host_buft);
++    skv->set_user_eval_callback(cparams.cb_eval, cparams.cb_eval_user_data);
++    const bool res = skv->apply(model, cfg);
++    if (skv->generation() != prev_gen) {
++        gf_res_prev_active = nullptr;
++        sched_need_reserve = true;
++    }
++    return res;
++}
++
++bool llama_context::set_adapter_skv_shard(llama_skv_shard * shard) {
++    const uint64_t prev_gen = skv->generation();
++    const bool has_gpu = (backends.size() > 1 || (backends.size() == 1 && backends[0].get() != backend_cpu));
++    ggml_backend_buffer_type_t host_buft = has_gpu ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[0].get())) : nullptr;
++    skv->set_backend_info(has_gpu, host_buft);
++    skv->set_user_eval_callback(cparams.cb_eval, cparams.cb_eval_user_data);
++    const bool res = skv->attach_shard(model, shard);
++    if (skv->generation() != prev_gen) {
++        gf_res_prev_active = nullptr;
++        sched_need_reserve = true;
++    }
++    return res;
++}
++
++bool llama_context::skv_set_allowed_entities(const int64_t * ent_ids, int32_t n_allowed, bool enforce) {
++    return skv->set_allowed_entities(ent_ids, n_allowed, enforce);
++}
++
++bool llama_context::skv_set_recal(const char * recal_path) {
++    return skv->set_recal(recal_path);
++}
++
++void llama_context::skv_reset_session() {
++    skv->reset_session();
++}
++
++bool llama_context::skv_begin_turn(bool carry_if_empty) {
++    return skv->begin_turn(carry_if_empty);
++}
++
++void llama_context::skv_get_stats(llama_skv_stats * out) const {
++    skv->get_stats(out);
++}
++
++void llama_context::skv_reset_stats() {
++    skv->reset_stats();
++}
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -2184,6 +2237,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    // Dynamic zero-rebuild eval callback toggle for CUDA / MLP_IO SKV execution
++    if (skv->is_active() && !skv->uses_graph_custom_op()) {
++        skv->begin_ubatch(ubatch.n_tokens, ubatch.token);
++        if (skv->needs_eval_callback(ubatch.n_tokens)) {
++            ggml_backend_sched_set_eval_callback(sched.get(), llama_adapter_skv::eval_callback, skv.get());
++        } else {
++            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        }
++    } else if (skv->needs_cb_restore()) {
++        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        skv->clear_cb_restore();
++    }
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -3432,6 +3498,8 @@ llm_graph_params llama_context::graph_params(
+         /*.sched       =*/ sched.get(),
+         /*.backend_cpu =*/ backend_cpu,
+         /*.cvec        =*/ cvec.get(),
++        /*.skv         =*/ (skv->is_active() && skv->uses_graph_custom_op()) ? skv.get() : nullptr,
++        /*.skv_gen     =*/ skv->generation(),
+         /*.loras       =*/ loras.get(),
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
+@@ -5320,6 +5388,109 @@ int32_t llama_set_adapter_cvec(
+     return res ? 0 : -1;
+ }
+ 
++struct llama_skv_config llama_skv_default_config(void) {
++    struct llama_skv_config cfg = {
++        /*.shard_path         =*/ nullptr,
++        /*.aux_path           =*/ nullptr,
++        /*.recal_path         =*/ nullptr,
++        /*.preset             =*/ "fast",
++        /*.hook_point         =*/ LLAMA_SKV_HOOK_L_OUT,
++        /*.ent_layer_start    =*/ 4,
++        /*.ent_layer_end      =*/ 4,
++        /*.rel_layer          =*/ 5,
++        /*.mem_layer_start    =*/ 10,
++        /*.mem_layer_end      =*/ 17,
++        /*.top_k_entities     =*/ 1,
++        /*.skv_nthreads       =*/ 1,
++        /*.mode               =*/ 1,      // SKV_SIC
++        /*.k_read             =*/ 3,
++        /*.route_mode         =*/ 1,      // SKV_ROUTE_TOPK
++        /*.route_latest       =*/ 0,      // running max
++        /*.rel_mode           =*/ 2,      // SKV_REL_ARGMAX
++        /*.veto_flags         =*/ 0,
++        /*.tau                =*/ 0.40f,
++        /*.tau_e              =*/ 0.53f,
++        /*.tau_c1             =*/ -3.0f,
++        /*.tau_r              =*/ 0.50f,
++        /*.tau_ood            =*/ 0.50f,
++        /*.rel_margin         =*/ 0.0f,
++        /*.res_max            =*/ 1.0f,
++        /*.ent_margin         =*/ 0.0f,
++        /*.dec_margin         =*/ 0.0f,
++        /*.normalize_ent      =*/ true,
++        /*.normalize_mid      =*/ true,
++        /*.decode_lock_entity =*/ true,
++        /*.verify_shard       =*/ true,
++    };
++    return cfg;
++}
++
++struct llama_skv_shard * llama_skv_shard_load(const struct llama_model * model, const struct llama_skv_config * cfg) {
++    if (!model) {
++        return nullptr;
++    }
++    return llama_adapter_skv::load_shard(*model, cfg);
++}
++
++void llama_skv_shard_free(struct llama_skv_shard * shard) {
++    llama_adapter_skv::free_shard(shard);
++}
++
++int32_t llama_set_adapter_skv(struct llama_context * ctx, const struct llama_skv_config * cfg) {
++    if (!ctx) {
++        return -1;
++    }
++    return ctx->set_adapter_skv(cfg) ? 0 : -1;
++}
++
++int32_t llama_set_adapter_skv_shard(struct llama_context * ctx, struct llama_skv_shard * shard) {
++    if (!ctx) {
++        return -1;
++    }
++    return ctx->set_adapter_skv_shard(shard) ? 0 : -1;
++}
++
++int32_t llama_skv_set_allowed_entities(struct llama_context * ctx, const int64_t * ent_ids, int32_t n_allowed, bool enforce) {
++    if (!ctx) {
++        return -1;
++    }
++    return ctx->skv_set_allowed_entities(ent_ids, n_allowed, enforce) ? 0 : -1;
++}
++
++int32_t llama_skv_set_recal(struct llama_context * ctx, const char * recal_path) {
++    if (!ctx) {
++        return -1;
++    }
++    return ctx->skv_set_recal(recal_path) ? 0 : -1;
++}
++
++void llama_skv_reset_session(struct llama_context * ctx) {
++    if (ctx) {
++        ctx->skv_reset_session();
++    }
++}
++
++int32_t llama_skv_begin_turn(struct llama_context * ctx, bool carry_if_empty) {
++    if (!ctx) {
++        return -1;
++    }
++    return ctx->skv_begin_turn(carry_if_empty) ? 0 : -1;
++}
++
++int32_t llama_skv_get_stats(const struct llama_context * ctx, struct llama_skv_stats * out) {
++    if (!ctx || !out) {
++        return -1;
++    }
++    ctx->skv_get_stats(out);
++    return 0;
++}
++
++void llama_skv_reset_stats(struct llama_context * ctx) {
++    if (ctx) {
++        ctx->skv_reset_stats();
++    }
++}
++
+ //
+ // memory
+ //
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23ae..58cc11fa8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -5,6 +5,7 @@
+ #include "llama-cparams.h"
+ #include "llama-graph.h"
+ #include "llama-adapter.h"
++#include "llama-skv.h"
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+ #include "llama-moe-cache.h"
+@@ -154,6 +155,15 @@ struct llama_context {
+                 int32_t   il_start,
+                 int32_t   il_end);
+ 
++    bool set_adapter_skv(const llama_skv_config * cfg);
++    bool set_adapter_skv_shard(llama_skv_shard * shard);
++    bool skv_set_allowed_entities(const int64_t * ent_ids, int32_t n_allowed, bool enforce);
++    bool skv_set_recal(const char * recal_path);
++    void skv_reset_session();
++    bool skv_begin_turn(bool carry_if_empty);
++    void skv_get_stats(llama_skv_stats * out) const;
++    void skv_reset_stats();
++
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
+     // ret contains the status of the graph computation
+@@ -363,6 +373,7 @@ private:
+     bool kv_rows_active = false;
+ 
+     llama_adapter_cvec_ptr  cvec;
++    llama_adapter_skv_ptr   skv;
+     llama_adapter_loras_ptr loras;
+ 
+     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f4051ca4f..46a64421a 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1802,6 +1802,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     sched            (params.sched),
+     backend_cpu      (params.backend_cpu),
+     cvec             (params.cvec),
++    skv              (params.skv),
+     loras            (params.loras),
+     mctx             (params.mctx),
+     cross            (params.cross),
+@@ -1836,7 +1837,11 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
+ ggml_tensor * llm_graph_context::build_cvec(
+          ggml_tensor * cur,
+                  int   il) const {
+-    return cvec->apply_to(ctx0, cur, il);
++    cur = cvec->apply_to(ctx0, cur, il);
++    if (skv != nullptr) {
++        cur = skv->apply_to(ctx0, cur, il);
++    }
++    return cur;
+ }
+ 
+ ggml_tensor * llm_graph_context::build_hadamard_input(
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b830d5059..1bbd93aa7 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -4,6 +4,7 @@
+ #include "llama-batch.h"
+ #include "llama-hparams.h"
+ #include "llama-adapter.h"
++#include "llama-skv.h"
+ 
+ #include <cstdint>
+ #include <cstdlib>
+@@ -900,6 +901,8 @@ struct llm_graph_params {
+     ggml_backend_t backend_cpu;
+ 
+     const llama_adapter_cvec     * cvec;
++    llama_adapter_skv            * skv;
++    uint64_t                       skv_gen;
+     const llama_adapter_loras    * loras;
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+@@ -1010,6 +1013,8 @@ struct llm_graph_params {
+             model == other.model &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
++            skv   == other.skv   &&
++            skv_gen == other.skv_gen &&
+             loras == other.loras &&
+             cross == other.cross;
+     }
+@@ -1177,6 +1182,7 @@ struct llm_graph_context {
+     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+ 
+     const llama_adapter_cvec     * cvec;
++    llama_adapter_skv            * skv;
+     const llama_adapter_loras    * loras;
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+diff --git a/src/llama-skv.cpp b/src/llama-skv.cpp
+new file mode 100644
+index 000000000..1b0c1240c
+--- /dev/null
++++ b/src/llama-skv.cpp
+@@ -0,0 +1,1585 @@
++#include "llama-skv.h"
++#include "llama-impl.h"
++#include "llama-model.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <fstream>
++#include <limits>
++
++#ifdef LLAMA_USE_SKV
++#include <skv_engine.h>
++#endif
++
++static constexpr int32_t SKV_D_REL_ORTHO = 128;
++static constexpr int32_t SKV_REL_BLOCK   = 8;
++
++// Qwen chat template decision markers:
++//   Qwen2.5: <|im_start|>assistant\n
++static constexpr llama_token QWEN_IM_START  = 151644;
++static constexpr llama_token QWEN_ASSISTANT = 77091;
++static constexpr llama_token QWEN_NL        = 198;
++//   Qwen4: <|im_start|>assistant\n  and  <think>...</think> empty-think suffix
++static constexpr llama_token QWEN4_IM_START   = 248045;
++static constexpr llama_token QWEN4_ASSISTANT  = 74455;
++static constexpr llama_token QWEN4_THINK_OPEN = 248068;
++static constexpr llama_token QWEN4_THINK_CLOSE = 248069;
++
++struct llama_skv_recal_data {
++    int32_t d = 0;
++    int32_t n_layers = 0;
++    int32_t mode = 0; // 0 = off, 1 = mean_shift, 2 = procrustes_affine
++    std::vector<uint8_t> layer_mask;
++    std::vector<std::vector<float>> src_mu; // mode 1: additive bias; mode 2: source (quant) mean
++    std::vector<std::vector<float>> dst_mu; // mode 2: target (BF16) mean
++    std::vector<std::vector<float>> rot_t;  // mode 2: R^T (d x d row-major) so out[j] = dot(x-src_mu, rot_t[j]) + dst_mu[j]
++};
++
++static bool load_recal_file(const char * path, int32_t expected_d, int32_t expected_n_layers, llama_skv_recal_data & out) {
++    out = {};
++    if (!path || path[0] == '\0') {
++        return true;
++    }
++    std::ifstream in(path, std::ios::binary);
++    if (!in) {
++        LLAMA_LOG_ERROR("%s: failed to open recal file '%s'\n", __func__, path);
++        return false;
++    }
++    char magic[8] = {};
++    in.read(magic, 8);
++    if (!in || std::memcmp(magic, "SKVREC01", 8) != 0) {
++        LLAMA_LOG_ERROR("%s: invalid magic in recal file '%s'\n", __func__, path);
++        return false;
++    }
++    uint32_t d = 0, nl = 0, mode = 0;
++    in.read(reinterpret_cast<char *>(&d), sizeof(uint32_t));
++    in.read(reinterpret_cast<char *>(&nl), sizeof(uint32_t));
++    in.read(reinterpret_cast<char *>(&mode), sizeof(uint32_t));
++    if (!in || (int32_t) d != expected_d || (int32_t) nl != expected_n_layers || (mode != 1 && mode != 2)) {
++        LLAMA_LOG_ERROR("%s: recal header mismatch (d=%u/%d, nl=%u/%d, mode=%u)\n",
++                        __func__, d, expected_d, nl, expected_n_layers, mode);
++        return false;
++    }
++    out.d = (int32_t) d;
++    out.n_layers = (int32_t) nl;
++    out.mode = (int32_t) mode;
++    out.layer_mask.resize(nl);
++    in.read(reinterpret_cast<char *>(out.layer_mask.data()), nl);
++    out.src_mu.resize(nl);
++    out.dst_mu.resize(nl);
++    out.rot_t.resize(nl);
++    for (uint32_t l = 0; l < nl; ++l) {
++        if (!out.layer_mask[l]) {
++            continue;
++        }
++        out.src_mu[l].resize(d);
++        in.read(reinterpret_cast<char *>(out.src_mu[l].data()), (std::streamsize) (d * sizeof(float)));
++        if (mode == 2) {
++            out.dst_mu[l].resize(d);
++            out.rot_t[l].resize((size_t) d * (size_t) d);
++            in.read(reinterpret_cast<char *>(out.dst_mu[l].data()), (std::streamsize) (d * sizeof(float)));
++            in.read(reinterpret_cast<char *>(out.rot_t[l].data()), (std::streamsize) ((size_t) d * (size_t) d * sizeof(float)));
++        }
++    }
++    if (!in) {
++        LLAMA_LOG_ERROR("%s: truncated recal file '%s'\n", __func__, path);
++        out = {};
++        return false;
++    }
++    LLAMA_LOG_INFO("%s: loaded SKV recal '%s' (mode=%d, d=%d, n_layers=%d)\n", __func__, path, out.mode, out.d, out.n_layers);
++    return true;
++}
++
++struct llama_skv_shard {
++#ifdef LLAMA_USE_SKV
++    skv_engine * eng    = nullptr;
++    skv_geom     geom   = {};
++    skv_params   params = {};
++#endif
++    int32_t  n_layer         = 0;
++    int32_t  n_embd          = 0;
++    int32_t  hook_point      = LLAMA_SKV_HOOK_L_OUT;
++    bool     has_ent         = false;
++    bool     has_rel         = false;
++    bool     normalize_ent   = true;
++    bool     normalize_mid   = true;
++    bool     decode_lock_entity = true;
++    int32_t  ent_layer_start = -1;
++    int32_t  ent_layer_end   = -1;
++    int32_t  rel_layer       = -1;
++    int32_t  mem_layer_start = -1;
++    int32_t  mem_layer_end   = -1;
++    int32_t  top_k_entities  = 1;
++    int32_t  skv_nthreads    = 1;
++
++    // Optional .skvaux centering & external RelGate
++    bool has_ent_center = false;
++    bool has_mid_center = false;
++    std::vector<float> ent_center; // [G * d]
++    std::vector<float> mid_center; // [nl * d]
++
++    bool has_ext_rel    = false;
++    int32_t rel_n_fam    = 0;
++    int32_t rel_n_stored = 0;
++    int32_t rel_gate_mode = 2; // 0=cos, 1=margin, 2=wmargin
++    int32_t rel_trigger   = 1; // 0=rmax, 1=decide
++    bool    rel_has_whiten = false;
++    int32_t rel_n_prefix  = 0;
++    float   rel_tau       = 0.0f;
++    std::vector<int32_t> rel_stored_fam;
++    std::vector<float>   rel_center;   // [d]
++    std::vector<float>   rel_whiten_t; // [d * d] row-major W^T
++    std::vector<float>   rel_protos;   // [rel_n_fam * d]
++
++    llama_skv_recal_data default_recal;
++
++    ~llama_skv_shard() {
++#ifdef LLAMA_USE_SKV
++        if (eng) {
++            skv_free(eng);
++            eng = nullptr;
++        }
++#endif
++    }
++};
++
++static bool load_aux_file(const char * path, llama_skv_shard & sh) {
++    if (!path || path[0] == '\0') {
++        return true;
++    }
++    std::ifstream in(path, std::ios::binary);
++    if (!in) {
++        LLAMA_LOG_ERROR("%s: failed to open aux file '%s'\n", __func__, path);
++        return false;
++    }
++    char magic[8] = {};
++    in.read(magic, 8);
++    if (!in || std::memcmp(magic, "SKVAUX01", 8) != 0) {
++        LLAMA_LOG_ERROR("%s: invalid magic in aux file '%s'\n", __func__, path);
++        return false;
++    }
++    uint32_t d = 0, n_ent = 0, n_mem = 0, has_ec = 0, has_mc = 0, has_rg = 0;
++    in.read(reinterpret_cast<char *>(&d), 4);
++    in.read(reinterpret_cast<char *>(&n_ent), 4);
++    in.read(reinterpret_cast<char *>(&n_mem), 4);
++    in.read(reinterpret_cast<char *>(&has_ec), 4);
++    in.read(reinterpret_cast<char *>(&has_mc), 4);
++    in.read(reinterpret_cast<char *>(&has_rg), 4);
++    if (!in || (int32_t) d != sh.n_embd) {
++        LLAMA_LOG_ERROR("%s: aux d=%u != model n_embd=%d\n", __func__, d, sh.n_embd);
++        return false;
++    }
++    const int32_t expected_ent = sh.has_ent ? (sh.ent_layer_end - sh.ent_layer_start + 1) : 0;
++    const int32_t expected_mem = sh.mem_layer_end - sh.mem_layer_start + 1;
++    if (has_ec) {
++        if ((int32_t) n_ent != expected_ent) {
++            LLAMA_LOG_ERROR("%s: aux n_ent=%u != %d\n", __func__, n_ent, expected_ent);
++            return false;
++        }
++        sh.ent_center.resize((size_t) n_ent * d);
++        in.read(reinterpret_cast<char *>(sh.ent_center.data()), (std::streamsize) (sh.ent_center.size() * sizeof(float)));
++        sh.has_ent_center = true;
++    }
++    if (has_mc) {
++        if ((int32_t) n_mem != expected_mem) {
++            LLAMA_LOG_ERROR("%s: aux n_mem=%u != %d\n", __func__, n_mem, expected_mem);
++            return false;
++        }
++        sh.mid_center.resize((size_t) n_mem * d);
++        in.read(reinterpret_cast<char *>(sh.mid_center.data()), (std::streamsize) (sh.mid_center.size() * sizeof(float)));
++        sh.has_mid_center = true;
++    }
++    if (has_rg) {
++        uint32_t nf = 0, ns = 0, rmode = 0, rtrig = 0, rwh = 0, rpref = 0;
++        float rtau = 0.0f;
++        in.read(reinterpret_cast<char *>(&nf), 4);
++        in.read(reinterpret_cast<char *>(&ns), 4);
++        in.read(reinterpret_cast<char *>(&rmode), 4);
++        in.read(reinterpret_cast<char *>(&rtrig), 4);
++        in.read(reinterpret_cast<char *>(&rwh), 4);
++        in.read(reinterpret_cast<char *>(&rpref), 4);
++        in.read(reinterpret_cast<char *>(&rtau), 4);
++        sh.rel_n_fam      = (int32_t) nf;
++        sh.rel_n_stored   = (int32_t) ns;
++        sh.rel_gate_mode  = (int32_t) rmode;
++        sh.rel_trigger    = (int32_t) rtrig;
++        sh.rel_has_whiten = (rwh != 0);
++        sh.rel_n_prefix   = (int32_t) rpref;
++        sh.rel_tau        = rtau;
++        sh.rel_stored_fam.resize(ns);
++        in.read(reinterpret_cast<char *>(sh.rel_stored_fam.data()), (std::streamsize) (ns * sizeof(int32_t)));
++        sh.rel_center.resize(d);
++        in.read(reinterpret_cast<char *>(sh.rel_center.data()), (std::streamsize) (d * sizeof(float)));
++        if (sh.rel_has_whiten) {
++            sh.rel_whiten_t.resize((size_t) d * (size_t) d);
++            in.read(reinterpret_cast<char *>(sh.rel_whiten_t.data()), (std::streamsize) (sh.rel_whiten_t.size() * sizeof(float)));
++        }
++        sh.rel_protos.resize((size_t) nf * d);
++        in.read(reinterpret_cast<char *>(sh.rel_protos.data()), (std::streamsize) (sh.rel_protos.size() * sizeof(float)));
++        sh.has_ext_rel = true;
++    }
++    if (!in) {
++        LLAMA_LOG_ERROR("%s: truncated aux file '%s'\n", __func__, path);
++        return false;
++    }
++    LLAMA_LOG_INFO("%s: loaded SKV aux '%s' (ent_center=%d, mid_center=%d, ext_rel=%d[fam=%d,stored=%d,whiten=%d,trig=%d])\n",
++                   __func__, path, (int) sh.has_ent_center, (int) sh.has_mid_center,
++                   (int) sh.has_ext_rel, sh.rel_n_fam, sh.rel_n_stored,
++                   (int) sh.rel_has_whiten, sh.rel_trigger);
++    return true;
++}
++
++struct llama_skv_layer_hook {
++    llama_adapter_skv * skv = nullptr;
++    int32_t il = -1;
++};
++
++struct llama_adapter_skv::impl {
++    std::unique_ptr<llama_skv_shard> owned_shard;
++    const llama_skv_shard * shard = nullptr;
++
++#ifdef LLAMA_USE_SKV
++    skv_session * sess         = nullptr;
++    skv_session * scratch_sess = nullptr;
++#endif
++
++    // Runtime recalibration override (if set via llama_skv_set_recal)
++    bool has_override_recal = false;
++    llama_skv_recal_data override_recal;
++
++    // Backend / callback state
++    bool has_gpu = false;
++    ggml_backend_buffer_type_t pinned_host_buft = nullptr;
++    ggml_backend_buffer_t      pinned_buf       = nullptr;
++    float *                    pinned_ptr       = nullptr;
++    size_t                     pinned_floats    = 0;
++
++    ggml_backend_sched_eval_callback user_cb_eval = nullptr;
++    void *                           user_cb_data = nullptr;
++    bool                             cb_restore_pending = false;
++
++    std::vector<llama_skv_layer_hook> layer_hooks;
++
++    // E4 LexGuard allowlist state
++    bool lex_enforce = false;
++    bool lex_closed  = false;
++
++    // Per-ubatch tracking
++    int64_t cur_n_tokens = 0;
++    std::vector<uint8_t> cur_is_dec; // [cur_n_tokens] for RelGate trigger=decide
++    llama_token prev_tok_2 = -1;
++    llama_token prev_tok_1 = -1;
++
++    // External RelGate running state (held across decode steps)
++    std::vector<float>   rel_held_slack;   // [rel_n_stored]
++    std::vector<uint8_t> prefill_rel_open; // [n_tokens * rel_n_stored]
++    bool                 prefill_any_rel_open = true;
++    bool                 b1_rel_any           = true;
++
++    // Reusable buffers
++    std::vector<float>   q_ent_buf;
++    std::vector<float>   q_rel_buf;
++    std::vector<float>   q_mid_buf;
++    std::vector<float>   recal_tmp;
++    std::vector<float>   rel_z_buf;
++    std::vector<float>   rel_u_buf;
++    std::vector<float>   rel_scores_buf;
++    std::vector<int64_t> tok_n_cand;
++    std::vector<int32_t> tok_n_routes;
++    std::vector<int64_t> tok_routes;
++    bool                 b1_active = false;
++    bool                 prefill_skip_mem = false;
++
++    // Pending delta buffer for MLP_IO hook (ffn_norm / 2nd hc_mixed -> ffn_out)
++    std::vector<float>                 pending_delta;       // [n_tokens * d]
++    std::vector<uint8_t>               pending_tok_fired;   // [n_tokens]
++    std::vector<uint8_t>               pending_layer_ready; // [n_layer]
++    std::vector<const ggml_tensor *>   attn_hc_mixed_ptr;   // [n_layer] first hc_mixed-{il} (attn) per ubatch
++    int32_t                            pending_layer_il = -1;
++
++    llama_skv_stats stats = {};
++
++    const llama_skv_recal_data * active_recal() const {
++        if (has_override_recal && override_recal.mode > 0) {
++            return &override_recal;
++        }
++        if (shard && shard->default_recal.mode > 0) {
++            return &shard->default_recal;
++        }
++        return nullptr;
++    }
++
++    float * ensure_pinned(size_t n_floats) {
++        if (n_floats <= pinned_floats && pinned_ptr != nullptr) {
++            return pinned_ptr;
++        }
++        if (pinned_buf) {
++            ggml_backend_buffer_free(pinned_buf);
++            pinned_buf = nullptr;
++            pinned_ptr = nullptr;
++            pinned_floats = 0;
++        }
++        const size_t alloc_floats = std::max(n_floats, (size_t) 256 * (size_t) std::max(1, shard ? shard->n_embd : 3584));
++        if (pinned_host_buft) {
++            pinned_buf = ggml_backend_buft_alloc_buffer(pinned_host_buft, alloc_floats * sizeof(float));
++            if (pinned_buf) {
++                pinned_ptr = static_cast<float *>(ggml_backend_buffer_get_base(pinned_buf));
++                pinned_floats = alloc_floats;
++                return pinned_ptr;
++            }
++        }
++        // Fallback to standard host vector if pinned alloc unavailable
++        fallback_host_buf.resize(alloc_floats);
++        pinned_ptr = fallback_host_buf.data();
++        pinned_floats = alloc_floats;
++        return pinned_ptr;
++    }
++    std::vector<float> fallback_host_buf;
++
++    void free_pinned() {
++        if (pinned_buf) {
++            ggml_backend_buffer_free(pinned_buf);
++            pinned_buf = nullptr;
++        }
++        pinned_ptr = nullptr;
++        pinned_floats = 0;
++        fallback_host_buf.clear();
++    }
++
++    void free_sessions() {
++#ifdef LLAMA_USE_SKV
++        if (scratch_sess) {
++            skv_session_free(scratch_sess);
++            scratch_sess = nullptr;
++        }
++        if (sess) {
++            skv_session_free(sess);
++            sess = nullptr;
++        }
++#endif
++    }
++
++    bool layer_is_hooked_lout(int il) const {
++        if (!shard) return false;
++        if (shard->has_ent && il >= shard->ent_layer_start && il <= shard->ent_layer_end) return true;
++        if (shard->has_rel && il == shard->rel_layer) return true;
++        if (il >= shard->mem_layer_start && il <= shard->mem_layer_end) return true;
++        return false;
++    }
++
++#ifdef LLAMA_USE_SKV
++    bool process_layer_host(
++            int32_t il,
++            float * host_rows,
++            int64_t n_tokens,
++            int64_t row_stride_floats,
++            bool is_mlp_io,
++            bool & out_modified_inplace);
++#endif
++
++    ~impl() {
++        free_sessions();
++        free_pinned();
++    }
++};
++
++#ifdef LLAMA_USE_SKV
++static void llama_skv_custom_op(struct ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
++    if (ith != 0) {
++        return;
++    }
++    auto * hook = static_cast<llama_skv_layer_hook *>(userdata);
++    if (hook && hook->skv) {
++        hook->skv->on_layer(hook->il, dst);
++    }
++}
++
++static inline void apply_recal_row(
++        const float * src, float * dst, int32_t d, int32_t il,
++        const llama_skv_recal_data * rec, bool & used_dst) {
++    if (!rec || rec->mode == 0 || il < 0 || il >= rec->n_layers || !rec->layer_mask[il]) {
++        used_dst = false;
++        return;
++    }
++    used_dst = true;
++    if (rec->mode == 1) {
++        const float * b = rec->src_mu[il].data();
++        for (int32_t j = 0; j < d; ++j) {
++            dst[j] = src[j] + b[j];
++        }
++    } else if (rec->mode == 2) {
++        const float * sm = rec->src_mu[il].data();
++        const float * dm = rec->dst_mu[il].data();
++        const float * rt = rec->rot_t[il].data();
++        // Temporary centered vector on stack/small VLA-free buffer via thread_local
++        thread_local std::vector<float> centered;
++        if ((int32_t) centered.size() < d) centered.resize((size_t) d);
++        for (int32_t j = 0; j < d; ++j) {
++            centered[j] = src[j] - sm[j];
++        }
++        const float * c = centered.data();
++        for (int32_t j = 0; j < d; ++j) {
++            const float * rrow = rt + (size_t) j * (size_t) d;
++            float acc = 0.0f;
++            for (int32_t i = 0; i < d; ++i) {
++                acc += c[i] * rrow[i];
++            }
++            dst[j] = acc + dm[j];
++        }
++    }
++}
++
++static inline void center_and_l2_normalize_row(
++        const float * src, const float * center, float * dst, int32_t d, float scale, bool do_norm) {
++    if (do_norm) {
++        float ss = 0.0f;
++        if (center) {
++            for (int32_t j = 0; j < d; ++j) {
++                const float v = src[j] - center[j];
++                dst[j] = v;
++                ss += v * v;
++            }
++        } else {
++            for (int32_t j = 0; j < d; ++j) {
++                const float v = src[j];
++                dst[j] = v;
++                ss += v * v;
++            }
++        }
++        const float inv = scale / std::max(std::sqrt(ss), 1e-12f);
++        for (int32_t j = 0; j < d; ++j) {
++            dst[j] *= inv;
++        }
++    } else {
++        if (center) {
++            for (int32_t j = 0; j < d; ++j) {
++                dst[j] = (src[j] - center[j]) * scale;
++            }
++        } else if (scale == 1.0f) {
++            std::memcpy(dst, src, (size_t) d * sizeof(float));
++        } else {
++            for (int32_t j = 0; j < d; ++j) {
++                dst[j] = src[j] * scale;
++            }
++        }
++    }
++}
++
++static inline void encode_rel_open_ortho(const uint8_t * rel_open, int32_t n_stored, float * out128) {
++    std::memset(out128, 0, SKV_D_REL_ORTHO * sizeof(float));
++    bool any = false;
++    for (int32_t r = 0; r < n_stored; ++r) {
++        if (rel_open[r]) {
++            for (int32_t k = 0; k < SKV_REL_BLOCK; ++k) {
++                out128[r * SKV_REL_BLOCK + k] = 1.0f;
++            }
++            any = true;
++        }
++    }
++    if (!any) {
++        out128[SKV_D_REL_ORTHO - 1] = 1.0f;
++    }
++}
++
++static void eval_ext_rel_token(
++        const llama_skv_shard & sh,
++        const float * row,
++        std::vector<float> & z_buf,
++        std::vector<float> & u_buf,
++        std::vector<float> & scores_buf,
++        float * out_slack) {
++    const int32_t d  = sh.n_embd;
++    const int32_t nf = sh.rel_n_fam;
++    const int32_t ns = sh.rel_n_stored;
++    if ((int32_t) z_buf.size() < d) z_buf.resize((size_t) d);
++    if ((int32_t) u_buf.size() < d) u_buf.resize((size_t) d);
++    if ((int32_t) scores_buf.size() < nf) scores_buf.resize((size_t) nf);
++
++    const float * rc = sh.rel_center.data();
++    for (int32_t j = 0; j < d; ++j) {
++        z_buf[j] = row[j] - rc[j];
++    }
++    const float * u_src = z_buf.data();
++    if (sh.rel_has_whiten) {
++        const float * wt = sh.rel_whiten_t.data();
++        const float * zp = z_buf.data();
++        for (int32_t j = 0; j < d; ++j) {
++            const float * wrow = wt + (size_t) j * (size_t) d;
++            float acc = 0.0f;
++            for (int32_t i = 0; i < d; ++i) {
++                acc += zp[i] * wrow[i];
++            }
++            u_buf[j] = acc;
++        }
++        u_src = u_buf.data();
++    }
++    float ss = 0.0f;
++    for (int32_t j = 0; j < d; ++j) {
++        ss += u_src[j] * u_src[j];
++    }
++    const float inv = 1.0f / std::max(std::sqrt(ss), 1e-12f);
++    for (int32_t j = 0; j < d; ++j) {
++        u_buf[j] = u_src[j] * inv;
++    }
++
++    // Scores s[f] = dot(u, protos[f])
++    const float * up = u_buf.data();
++    for (int32_t f = 0; f < nf; ++f) {
++        const float * pf = sh.rel_protos.data() + (size_t) f * (size_t) d;
++        float dot = 0.0f;
++        for (int32_t j = 0; j < d; ++j) {
++            dot += up[j] * pf[j];
++        }
++        scores_buf[f] = dot;
++    }
++
++    // Slack
++    for (int32_t i = 0; i < ns; ++i) {
++        const int32_t fi = sh.rel_stored_fam[i];
++        const float own = scores_buf[fi];
++        if (sh.rel_gate_mode == 0) {
++            out_slack[i] = own - sh.rel_tau;
++        } else {
++            float max_oth = -4.0f;
++            for (int32_t f = 0; f < nf; ++f) {
++                if (f != fi && scores_buf[f] > max_oth) {
++                    max_oth = scores_buf[f];
++                }
++            }
++            out_slack[i] = own - max_oth - sh.rel_tau;
++        }
++    }
++}
++
++static int parse_preset(const char * name) {
++    if (!name || name[0] == '\0' || std::strcmp(name, "fast") == 0) {
++        return SKV_PRESET_FAST;
++    }
++    if (std::strcmp(name, "balanced") == 0) {
++        return SKV_PRESET_BALANCED;
++    }
++    if (std::strcmp(name, "strict") == 0) {
++        return SKV_PRESET_STRICT;
++    }
++    if (std::strcmp(name, "exact") == 0) {
++        return SKV_PRESET_EXACT;
++    }
++    return -1;
++}
++
++static inline bool parse_layer_suffix(const char * s, int32_t & out_il) {
++    if (!s || s[0] < '0' || s[0] > '9') {
++        return false;
++    }
++    int32_t v = 0;
++    while (*s >= '0' && *s <= '9') {
++        v = v * 10 + (*s - '0');
++        ++s;
++    }
++    if (*s != '\0') {
++        return false;
++    }
++    out_il = v;
++    return true;
++}
++#endif
++
++llama_skv_shard * llama_adapter_skv::load_shard(const llama_model & model, const llama_skv_config * cfg) {
++    if (cfg == nullptr || cfg->shard_path == nullptr || cfg->shard_path[0] == '\0') {
++        return nullptr;
++    }
++#ifndef LLAMA_USE_SKV
++    (void) model;
++    LLAMA_LOG_ERROR("%s: llama.cpp was built without LLAMA_SKV_DIR; SKV support disabled\n", __func__);
++    return nullptr;
++#else
++    const int32_t n_layer = (int32_t) model.hparams.n_layer();
++    const int32_t n_embd  = (int32_t) model.hparams.n_embd;
++
++    const int preset_id = parse_preset(cfg->preset);
++    if (preset_id < 0) {
++        LLAMA_LOG_ERROR("%s: unknown SKV preset '%s'\n", __func__, cfg->preset);
++        return nullptr;
++    }
++
++    skv_open_opts open_opts = {};
++    open_opts.willneed  = 0;
++    open_opts.kv_random = 1;
++    open_opts.populate  = 0;
++    open_opts.verify    = cfg->verify_shard ? 1 : 0;
++    open_opts.nthreads  = std::max(1, cfg->skv_nthreads);
++
++    skv_info info = {};
++    int err = SKV_OK;
++    skv_engine * eng = skv_open(cfg->shard_path, &open_opts, &info, &err);
++    if (!eng) {
++        LLAMA_LOG_ERROR("%s: skv_open('%s') failed: %s (%d)\n", __func__, cfg->shard_path, skv_strerror(err), err);
++        return nullptr;
++    }
++
++    skv_geom geom = {};
++    if (skv_geometry(eng, &geom) != SKV_OK) {
++        skv_free(eng);
++        return nullptr;
++    }
++    if (geom.d != n_embd) {
++        LLAMA_LOG_ERROR("%s: shard d=%d != model n_embd=%d\n", __func__, geom.d, n_embd);
++        skv_free(eng);
++        return nullptr;
++    }
++    if (cfg->mem_layer_start < 0 || cfg->mem_layer_end < cfg->mem_layer_start || cfg->mem_layer_end >= n_layer) {
++        LLAMA_LOG_ERROR("%s: invalid mem layer range [%d, %d] for n_layer=%d\n",
++                        __func__, cfg->mem_layer_start, cfg->mem_layer_end, n_layer);
++        skv_free(eng);
++        return nullptr;
++    }
++    const int32_t nl = cfg->mem_layer_end - cfg->mem_layer_start + 1;
++    if (nl != geom.n_layers) {
++        LLAMA_LOG_ERROR("%s: mem layer count %d != shard n_layers=%d\n", __func__, nl, geom.n_layers);
++        skv_free(eng);
++        return nullptr;
++    }
++
++    auto sh = std::make_unique<llama_skv_shard>();
++    sh->eng             = eng;
++    sh->geom            = geom;
++    sh->n_layer         = n_layer;
++    sh->n_embd          = n_embd;
++    sh->hook_point      = cfg->hook_point;
++    sh->mem_layer_start = cfg->mem_layer_start;
++    sh->mem_layer_end   = cfg->mem_layer_end;
++    sh->normalize_ent   = cfg->normalize_ent;
++    sh->normalize_mid   = cfg->normalize_mid;
++    sh->decode_lock_entity = cfg->decode_lock_entity;
++    sh->top_k_entities  = cfg->top_k_entities > 0 ? std::min(cfg->top_k_entities, (int32_t) SKV_MAX_ROUTE) : 1;
++    sh->skv_nthreads    = std::max(1, cfg->skv_nthreads);
++
++    sh->has_ent = cfg->ent_layer_start >= 0;
++    if (sh->has_ent) {
++        const int32_t e0 = cfg->ent_layer_start;
++        const int32_t e1 = cfg->ent_layer_end >= e0 ? cfg->ent_layer_end : e0;
++        if (e1 >= n_layer || e1 > cfg->mem_layer_start) {
++            LLAMA_LOG_ERROR("%s: invalid ent layer range [%d, %d]\n", __func__, e0, e1);
++            return nullptr;
++        }
++        const int32_t n_ent_l = e1 - e0 + 1;
++        if (n_ent_l * n_embd != geom.d_gate) {
++            LLAMA_LOG_ERROR("%s: ent layers (%d * %d = %d) != shard d_gate=%d\n",
++                            __func__, n_ent_l, n_embd, n_ent_l * n_embd, geom.d_gate);
++            return nullptr;
++        }
++        sh->ent_layer_start = e0;
++        sh->ent_layer_end   = e1;
++    }
++
++    sh->has_rel = cfg->rel_layer >= 0;
++    if (sh->has_rel) {
++        if (cfg->rel_layer >= n_layer || cfg->rel_layer > cfg->mem_layer_start) {
++            LLAMA_LOG_ERROR("%s: invalid rel_layer=%d\n", __func__, cfg->rel_layer);
++            return nullptr;
++        }
++        sh->rel_layer = cfg->rel_layer;
++    }
++
++    if (!load_aux_file(cfg->aux_path, *sh)) {
++        return nullptr;
++    }
++    if (!load_recal_file(cfg->recal_path, n_embd, n_layer, sh->default_recal)) {
++        return nullptr;
++    }
++
++    // Validate rel dimension: if external RelGate is present, shard expects d_rel == SKV_D_REL_ORTHO (128);
++    // otherwise shard expects d_rel == n_embd.
++    if (sh->has_rel) {
++        if (sh->has_ext_rel) {
++            if (geom.d_rel != SKV_D_REL_ORTHO) {
++                LLAMA_LOG_ERROR("%s: ext RelGate requires shard d_rel=%d, got %d\n", __func__, SKV_D_REL_ORTHO, geom.d_rel);
++                return nullptr;
++            }
++        } else if (n_embd != geom.d_rel) {
++            LLAMA_LOG_ERROR("%s: model n_embd=%d != shard d_rel=%d\n", __func__, n_embd, geom.d_rel);
++            return nullptr;
++        }
++    }
++
++    skv_params params = {};
++    skv_params_init(&params);
++    skv_params_use_preset(eng, preset_id, &params);
++    if (cfg->mode >= 0)         { params.mode         = cfg->mode; }
++    if (cfg->k_read > 0)        { params.k            = cfg->k_read; }
++    if (cfg->route_mode >= 0)   { params.route        = cfg->route_mode; }
++    if (cfg->route_latest >= 0) { params.route_latest = cfg->route_latest; }
++    if (cfg->rel_mode >= 0)     { params.rel_mode     = cfg->rel_mode; }
++    params.veto_flags = cfg->veto_flags;
++    params.tau        = cfg->tau;
++    params.tau_e      = cfg->tau_e;
++    params.tau_c1     = cfg->tau_c1;
++    params.tau_r      = cfg->tau_r;
++    params.tau_ood    = cfg->tau_ood;
++    params.rel_margin = cfg->rel_margin;
++    params.res_max    = cfg->res_max;
++    params.ent_margin = cfg->ent_margin;
++    params.dec_margin = cfg->dec_margin;
++    params.gated      = 1;
++    params.accumulate = (cfg->hook_point == LLAMA_SKV_HOOK_MLP_IO) ? 0 : 1;
++    sh->params        = params;
++
++    LLAMA_LOG_INFO("%s: loaded SKV shard '%s' (v%lld, %lld facts, %lld entities, d=%d, L=%d..%d, hook=%s, lock_ent=%d, simd=%s)\n",
++                   __func__, cfg->shard_path, (long long) info.version,
++                   (long long) geom.n_facts, (long long) geom.n_ent, geom.d,
++                   cfg->mem_layer_start, cfg->mem_layer_end,
++                   cfg->hook_point == LLAMA_SKV_HOOK_MLP_IO ? "MLP_IO" : "L_OUT",
++                   (int) cfg->decode_lock_entity, skv_build_info());
++
++    return sh.release();
++#endif
++}
++
++void llama_adapter_skv::free_shard(llama_skv_shard * shard) {
++    delete shard;
++}
++
++llama_adapter_skv::llama_adapter_skv() : pimpl(std::make_unique<impl>()) {
++    reset_stats();
++}
++
++llama_adapter_skv::~llama_adapter_skv() {
++    clear();
++}
++
++void llama_adapter_skv::set_backend_info(bool has_gpu, ggml_backend_buffer_type_t pinned_host_buft) {
++    pimpl->has_gpu = has_gpu;
++    pimpl->pinned_host_buft = pinned_host_buft;
++}
++
++void llama_adapter_skv::set_user_eval_callback(ggml_backend_sched_eval_callback cb, void * user_data) {
++    pimpl->user_cb_eval = cb;
++    pimpl->user_cb_data = user_data;
++}
++
++void llama_adapter_skv::clear() {
++    const bool was_custom_op = uses_graph_custom_op();
++    const bool was_active = (pimpl->shard != nullptr);
++    pimpl->free_sessions();
++    pimpl->shard = nullptr;
++    pimpl->owned_shard.reset();
++    pimpl->has_override_recal = false;
++    pimpl->override_recal = {};
++    pimpl->lex_enforce = false;
++    pimpl->lex_closed  = false;
++    pimpl->b1_active   = false;
++    pimpl->prefill_skip_mem = false;
++    pimpl->layer_hooks.clear();
++    pimpl->rel_held_slack.clear();
++    pimpl->prev_tok_2 = -1;
++    pimpl->prev_tok_1 = -1;
++    if (was_active) {
++        pimpl->cb_restore_pending = true;
++    }
++    if (was_custom_op) {
++        ++graph_gen;
++    }
++}
++
++bool llama_adapter_skv::is_active() const {
++    return pimpl->shard != nullptr;
++}
++
++bool llama_adapter_skv::uses_graph_custom_op() const {
++    return pimpl->shard != nullptr && !pimpl->has_gpu && pimpl->shard->hook_point == LLAMA_SKV_HOOK_L_OUT;
++}
++
++bool llama_adapter_skv::needs_cb_restore() const {
++    return pimpl->cb_restore_pending;
++}
++
++void llama_adapter_skv::clear_cb_restore() {
++    pimpl->cb_restore_pending = false;
++}
++
++bool llama_adapter_skv::attach_shard(const llama_model & model, llama_skv_shard * shard) {
++    const bool was_custom_op = uses_graph_custom_op();
++    pimpl->free_sessions();
++    pimpl->shard = nullptr;
++    pimpl->owned_shard.reset();
++    pimpl->has_override_recal = false;
++    pimpl->override_recal = {};
++    pimpl->lex_enforce = false;
++    pimpl->lex_closed  = false;
++    pimpl->b1_active   = false;
++    pimpl->prefill_skip_mem = false;
++    pimpl->prev_tok_2 = -1;
++    pimpl->prev_tok_1 = -1;
++
++    if (shard == nullptr) {
++        pimpl->cb_restore_pending = true;
++        if (was_custom_op) {
++            ++graph_gen;
++        }
++        return true;
++    }
++
++#ifndef LLAMA_USE_SKV
++    (void) model;
++    return false;
++#else
++    if (shard->n_embd != (int32_t) model.hparams.n_embd || shard->n_layer != (int32_t) model.hparams.n_layer()) {
++        LLAMA_LOG_ERROR("%s: shard geometry (%d, %d) != model (%d, %d)\n",
++                        __func__, shard->n_embd, shard->n_layer,
++                        (int32_t) model.hparams.n_embd, (int32_t) model.hparams.n_layer());
++        return false;
++    }
++
++    skv_session * sess         = skv_session_new(shard->eng);
++    skv_session * scratch_sess = skv_session_new(shard->eng);
++    if (!sess || !scratch_sess) {
++        if (scratch_sess) skv_session_free(scratch_sess);
++        if (sess)         skv_session_free(sess);
++        return false;
++    }
++    skv_session_set_top_k_entities(sess, shard->top_k_entities);
++
++    pimpl->shard        = shard;
++    pimpl->sess         = sess;
++    pimpl->scratch_sess = scratch_sess;
++
++    pimpl->layer_hooks.resize((size_t) shard->n_layer);
++    for (int32_t il = 0; il < shard->n_layer; ++il) {
++        pimpl->layer_hooks[il] = { this, il };
++    }
++    pimpl->q_mid_buf.resize((size_t) shard->n_embd);
++    pimpl->recal_tmp.resize((size_t) shard->n_embd);
++    pimpl->pending_layer_ready.assign((size_t) shard->n_layer, 0);
++    pimpl->attn_hc_mixed_ptr.assign((size_t) shard->n_layer, nullptr);
++    if (shard->has_ext_rel) {
++        pimpl->rel_held_slack.assign((size_t) shard->rel_n_stored, -8.0f);
++    } else {
++        pimpl->rel_held_slack.clear();
++    }
++    pimpl->b1_rel_any = true;
++
++    const bool now_custom_op = uses_graph_custom_op();
++    if (was_custom_op || now_custom_op) {
++        ++graph_gen;
++    }
++    return true;
++#endif
++}
++
++bool llama_adapter_skv::apply(const llama_model & model, const llama_skv_config * cfg) {
++    if (cfg == nullptr || cfg->shard_path == nullptr || cfg->shard_path[0] == '\0') {
++        clear();
++        return true;
++    }
++    llama_skv_shard * sh = load_shard(model, cfg);
++    if (!sh) {
++        return false;
++    }
++    if (!attach_shard(model, sh)) {
++        delete sh;
++        return false;
++    }
++    pimpl->owned_shard.reset(sh);
++    return true;
++}
++
++bool llama_adapter_skv::set_allowed_entities(const int64_t * ent_ids, int32_t n_allowed, bool enforce) {
++#ifdef LLAMA_USE_SKV
++    if (!pimpl->shard || !pimpl->sess) {
++        return false;
++    }
++    pimpl->lex_enforce = enforce;
++    if (!enforce) {
++        pimpl->lex_closed = false;
++        return skv_session_allow(pimpl->sess, nullptr, 0, SKV_ALLOW_ALL) == SKV_OK;
++    }
++    if (n_allowed <= 0 || ent_ids == nullptr) {
++        pimpl->lex_closed = true;
++        pimpl->b1_active  = false;
++        return skv_session_allow(pimpl->sess, nullptr, 0, SKV_ALLOW_ONLY) == SKV_OK;
++    }
++    pimpl->lex_closed = false;
++    return skv_session_allow(pimpl->sess, ent_ids, n_allowed, SKV_ALLOW_ONLY) == SKV_OK;
++#else
++    (void) ent_ids; (void) n_allowed; (void) enforce;
++    return false;
++#endif
++}
++
++bool llama_adapter_skv::set_recal(const char * recal_path) {
++    if (!pimpl->shard) {
++        return false;
++    }
++    if (!recal_path || recal_path[0] == '\0') {
++        pimpl->has_override_recal = false;
++        pimpl->override_recal = {};
++        return true;
++    }
++    llama_skv_recal_data tmp;
++    if (!load_recal_file(recal_path, pimpl->shard->n_embd, pimpl->shard->n_layer, tmp)) {
++        return false;
++    }
++    pimpl->override_recal = std::move(tmp);
++    pimpl->has_override_recal = true;
++    return true;
++}
++
++ggml_tensor * llama_adapter_skv::apply_to(ggml_context * ctx, ggml_tensor * cur, int il) {
++#ifdef LLAMA_USE_SKV
++    if (!uses_graph_custom_op() || !pimpl->layer_is_hooked_lout(il)) {
++        return cur;
++    }
++    ggml_tensor * out = ggml_custom_inplace(
++            ctx, cur, nullptr, 0, llama_skv_custom_op, /*n_tasks=*/1, &pimpl->layer_hooks[il]);
++    ggml_format_name(out, "skv_hook-%d", il);
++    return out;
++#else
++    (void) ctx; (void) il;
++    return cur;
++#endif
++}
++
++void llama_adapter_skv::reset_session() {
++#ifdef LLAMA_USE_SKV
++    if (pimpl->sess) {
++        skv_session_reset(pimpl->sess);
++    }
++    pimpl->lex_enforce = false;
++    pimpl->lex_closed  = false;
++    pimpl->b1_active   = false;
++    pimpl->prefill_skip_mem = false;
++    pimpl->prev_tok_2 = -1;
++    pimpl->prev_tok_1 = -1;
++    if (pimpl->shard && pimpl->shard->has_ext_rel) {
++        pimpl->rel_held_slack.assign((size_t) pimpl->shard->rel_n_stored, -8.0f);
++    }
++    pimpl->b1_rel_any = true;
++#endif
++}
++
++bool llama_adapter_skv::begin_turn(bool carry_if_empty) {
++#ifdef LLAMA_USE_SKV
++    if (!pimpl->sess) {
++        return false;
++    }
++    pimpl->b1_active = false;
++    pimpl->prefill_skip_mem = false;
++    return skv_session_begin_turn(pimpl->sess, carry_if_empty ? 1 : 0) == SKV_OK;
++#else
++    (void) carry_if_empty;
++    return false;
++#endif
++}
++
++void llama_adapter_skv::get_stats(llama_skv_stats * out) const {
++    if (out) {
++        *out = pimpl->stats;
++    }
++}
++
++void llama_adapter_skv::reset_stats() {
++    pimpl->stats = {};
++    pimpl->stats.last_route_ent   = -1;
++    pimpl->stats.last_route_score = -std::numeric_limits<double>::infinity();
++    pimpl->stats.last_rel_best    = -1;
++    pimpl->stats.last_rel_open    = -1;
++}
++
++void llama_adapter_skv::begin_ubatch(int64_t n_tokens, const llama_token * tokens) {
++    pimpl->cur_n_tokens = n_tokens;
++    pimpl->prefill_skip_mem = false;
++    pimpl->prefill_any_rel_open = true;
++    pimpl->pending_layer_il = -1;
++    if (!pimpl->pending_layer_ready.empty()) {
++        std::fill(pimpl->pending_layer_ready.begin(), pimpl->pending_layer_ready.end(), 0);
++    }
++    if (!pimpl->attn_hc_mixed_ptr.empty()) {
++        std::fill(pimpl->attn_hc_mixed_ptr.begin(), pimpl->attn_hc_mixed_ptr.end(), nullptr);
++    }
++
++    // Track Qwen2.5 & Qwen4 decision positions (<|im_start|>assistant\n and empty-think </think>) for external RelGate
++    pimpl->cur_is_dec.assign((size_t) std::max<int64_t>(0, n_tokens), 0);
++    if (tokens && n_tokens > 0) {
++        llama_token p2 = pimpl->prev_tok_2;
++        llama_token p1 = pimpl->prev_tok_1;
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            const llama_token cur = tokens[t];
++            const bool is_qwen25_asst = (cur == QWEN_NL && p1 == QWEN_ASSISTANT && p2 == QWEN_IM_START);
++            const bool is_qwen4_asst  = (cur == QWEN_NL && p1 == QWEN4_ASSISTANT && p2 == QWEN4_IM_START);
++            const bool is_qwen4_empty_think =
++                (cur == QWEN4_THINK_CLOSE && (p1 == QWEN4_THINK_OPEN || p2 == QWEN4_THINK_OPEN));
++            if (is_qwen25_asst || is_qwen4_asst || is_qwen4_empty_think) {
++                pimpl->cur_is_dec[t] = 1;
++            }
++            p2 = p1;
++            p1 = cur;
++        }
++        pimpl->prev_tok_2 = p2;
++        pimpl->prev_tok_1 = p1;
++    }
++}
++
++bool llama_adapter_skv::needs_eval_callback(int64_t n_tokens) {
++    if (!pimpl->shard) {
++        return false;
++    }
++    if (pimpl->lex_enforce && pimpl->lex_closed) {
++        pimpl->stats.total_cb_skips++;
++        return false;
++    }
++    if (n_tokens == 1) {
++        // On T=1 decode: if entity gate is locked AND inactive (or rel gate is closed), skip completely!
++        if (!pimpl->b1_active && pimpl->shard->decode_lock_entity) {
++            pimpl->stats.total_cb_skips++;
++            return false;
++        }
++        if (pimpl->shard->has_ext_rel && !pimpl->b1_rel_any && pimpl->shard->rel_trigger == 1) {
++            pimpl->b1_active = false;
++            pimpl->stats.total_cb_skips++;
++            return false;
++        }
++    }
++    return true;
++}
++
++#ifdef LLAMA_USE_SKV
++bool llama_adapter_skv::impl::process_layer_host(
++        int32_t il,
++        float * host_rows,
++        int64_t n_tokens,
++        int64_t row_stride_floats,
++        bool is_mlp_io,
++        bool & out_modified_inplace) {
++    auto & st = *this;
++    out_modified_inplace = false;
++    const llama_skv_shard & sh = *st.shard;
++    const int32_t d = sh.n_embd;
++    const llama_skv_recal_data * rec = st.active_recal();
++
++    // Helper to get optionally recalibrated read-only pointer for token t
++    auto get_src_row = [&](int64_t t) -> const float * {
++        const float * raw = host_rows + t * row_stride_floats;
++        bool used = false;
++        apply_recal_row(raw, st.recal_tmp.data(), d, il, rec, used);
++        return used ? st.recal_tmp.data() : raw;
++    };
++
++    // 1. Entity gate observation
++    const bool do_ent = sh.has_ent && il >= sh.ent_layer_start && il <= sh.ent_layer_end &&
++                        !(n_tokens == 1 && sh.decode_lock_entity);
++    if (do_ent) {
++        const int32_t n_ent_l = sh.ent_layer_end - sh.ent_layer_start + 1;
++        const int32_t g       = il - sh.ent_layer_start;
++        const int32_t dg      = sh.geom.d_gate;
++        const float   scale   = 1.0f / std::sqrt((float) n_ent_l);
++        const float * ec      = sh.has_ent_center ? (sh.ent_center.data() + (size_t) g * d) : nullptr;
++
++        if ((int64_t) st.q_ent_buf.size() < n_tokens * dg) {
++            st.q_ent_buf.resize((size_t) (n_tokens * dg));
++        }
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            const float * row = get_src_row(t);
++            float * out = st.q_ent_buf.data() + t * dg + (int64_t) g * d;
++            center_and_l2_normalize_row(row, ec, out, d, scale, sh.normalize_ent);
++        }
++    }
++
++    // 2. Relation gate observation
++    const bool do_rel = sh.has_rel && il == sh.rel_layer &&
++                        !(n_tokens == 1 && sh.has_ext_rel && sh.rel_trigger == 1);
++    if (do_rel) {
++        const int32_t dr = sh.geom.d_rel;
++        if ((int64_t) st.q_rel_buf.size() < n_tokens * dr) {
++            st.q_rel_buf.resize((size_t) (n_tokens * dr));
++        }
++        if (sh.has_ext_rel) {
++            const int32_t ns = sh.rel_n_stored;
++            std::vector<float> cur_slack((size_t) ns, -8.0f);
++            std::vector<uint8_t> ro((size_t) ns, 0);
++            bool any_open_in_batch = false;
++
++            if (sh.rel_trigger == 1) {
++                // Sample-and-hold at decision positions (<|im_start|>assistant\n)
++                std::vector<float> held = st.rel_held_slack;
++                for (int64_t t = 0; t < n_tokens; ++t) {
++                    if (t < (int64_t) st.cur_is_dec.size() && st.cur_is_dec[t]) {
++                        const float * row = get_src_row(t);
++                        eval_ext_rel_token(sh, row, st.rel_z_buf, st.rel_u_buf, st.rel_scores_buf, cur_slack.data());
++                        held = cur_slack;
++                    }
++                    bool tok_any = false;
++                    for (int32_t r = 0; r < ns; ++r) {
++                        ro[r] = (held[r] >= 0.0f) ? 1 : 0;
++                        tok_any |= (ro[r] != 0);
++                    }
++                    any_open_in_batch |= tok_any;
++                    encode_rel_open_ortho(ro.data(), ns, st.q_rel_buf.data() + t * dr);
++                }
++                st.rel_held_slack = held;
++                bool last_any = false;
++                for (int32_t r = 0; r < ns; ++r) last_any |= (held[r] >= 0.0f);
++                st.b1_rel_any = last_any;
++            } else {
++                // Running-max trigger
++                std::vector<float> run = st.rel_held_slack;
++                for (int64_t t = 0; t < n_tokens; ++t) {
++                    if (t >= sh.rel_n_prefix || n_tokens == 1) {
++                        const float * row = get_src_row(t);
++                        eval_ext_rel_token(sh, row, st.rel_z_buf, st.rel_u_buf, st.rel_scores_buf, cur_slack.data());
++                        for (int32_t r = 0; r < ns; ++r) {
++                            if (cur_slack[r] > run[r]) run[r] = cur_slack[r];
++                        }
++                    }
++                    bool tok_any = false;
++                    for (int32_t r = 0; r < ns; ++r) {
++                        ro[r] = (run[r] >= 0.0f) ? 1 : 0;
++                        tok_any |= (ro[r] != 0);
++                    }
++                    any_open_in_batch |= tok_any;
++                    encode_rel_open_ortho(ro.data(), ns, st.q_rel_buf.data() + t * dr);
++                }
++                st.rel_held_slack = run;
++                bool last_any = false;
++                for (int32_t r = 0; r < ns; ++r) last_any |= (run[r] >= 0.0f);
++                st.b1_rel_any = last_any;
++            }
++            st.prefill_any_rel_open = any_open_in_batch;
++            if (n_tokens > 1 && !any_open_in_batch) {
++                // Zero relations opened on ANY token in prefill -> skip L12..L19 completely!
++                st.prefill_skip_mem = true;
++                st.b1_active = false;
++            }
++        } else {
++            for (int64_t t = 0; t < n_tokens; ++t) {
++                const float * row = get_src_row(t);
++                std::memcpy(st.q_rel_buf.data() + t * dr, row, (size_t) dr * sizeof(float));
++            }
++        }
++    }
++
++    // 3. Memory read (and in-place inject for L_OUT, or pending_delta for MLP_IO)
++    if (il >= sh.mem_layer_start && il <= sh.mem_layer_end) {
++        const int32_t r  = il - sh.mem_layer_start;
++        const int32_t dg = sh.geom.d_gate;
++        const int32_t dr = sh.geom.d_rel;
++        const float * mc = sh.has_mid_center ? (sh.mid_center.data() + (size_t) r * d) : nullptr;
++
++        if (n_tokens == 1) {
++            if (r > 0 && !st.b1_active) {
++                return true;
++            }
++            const float * src_row = get_src_row(0);
++            center_and_l2_normalize_row(src_row, mc, st.q_mid_buf.data(), d, 1.0f, sh.normalize_mid);
++
++            const float * qe = (r == 0 && sh.has_ent && !sh.decode_lock_entity) ? st.q_ent_buf.data() : nullptr;
++            const float * qr = nullptr;
++            if (sh.has_rel) {
++                if (sh.has_ext_rel && sh.rel_trigger == 1) {
++                    // Use held rel_open encoded into q_rel_buf[0..dr]
++                    if ((int64_t) st.q_rel_buf.size() < dr) st.q_rel_buf.resize((size_t) dr);
++                    std::vector<uint8_t> ro((size_t) sh.rel_n_stored, 0);
++                    for (int32_t k = 0; k < sh.rel_n_stored; ++k) ro[k] = (st.rel_held_slack[k] >= 0.0f) ? 1 : 0;
++                    encode_rel_open_ortho(ro.data(), sh.rel_n_stored, st.q_rel_buf.data());
++                }
++                qr = st.q_rel_buf.data();
++            }
++
++            float * out_vec = nullptr;
++            if (is_mlp_io) {
++                if ((int64_t) st.pending_delta.size() < d) st.pending_delta.resize((size_t) d);
++                st.pending_tok_fired.assign(1, 0);
++                out_vec = st.pending_delta.data();
++            } else {
++                out_vec = host_rows;
++            }
++
++            int32_t nf = 0;
++            skv_stats sst = {};
++            const int nt = (r == 0 && qe != nullptr) ? sh.skv_nthreads : 1;
++            const int rc = skv_step(
++                    sh.eng, st.sess, &sh.params,
++                    qe, qr, st.q_mid_buf.data(),
++                    r, 1, out_vec, nullptr, nullptr, &nf, &sst, nt);
++            GGML_ASSERT(rc == SKV_OK);
++
++            st.stats.total_steps++;
++            st.stats.total_fired     += (uint64_t) nf;
++            st.stats.total_ns_stage1 += (uint64_t) sst.ns_stage1;
++            st.stats.total_ns_stage2 += (uint64_t) sst.ns_stage2;
++            st.stats.total_ns_stage3 += (uint64_t) sst.ns_stage3;
++
++            if (r == 0) {
++                st.b1_active              = (sst.n_cand > 0);
++                st.stats.last_route_ent   = sst.route_ent;
++                st.stats.last_route_score = sst.route_score;
++                st.stats.last_rel_best    = sst.rel_best;
++                st.stats.last_rel_open    = sst.rel_open;
++                st.stats.last_n_fired     = nf;
++            } else {
++                st.stats.last_n_fired    += nf;
++            }
++
++            if (nf > 0) {
++                if (is_mlp_io) {
++                    st.pending_tok_fired[0] = 1;
++                    st.pending_layer_ready[il] = 1;
++                    st.pending_layer_il = il;
++                } else {
++                    out_modified_inplace = true;
++                }
++            }
++        } else {
++            // Prefill path (n_tokens > 1)
++            if (is_mlp_io) {
++                if ((int64_t) st.pending_delta.size() < n_tokens * d) {
++                    st.pending_delta.resize((size_t) (n_tokens * d));
++                }
++                st.pending_tok_fired.assign((size_t) n_tokens, 0);
++            }
++            bool any_fired_layer = false;
++
++            if (r == 0) {
++                st.tok_n_cand.assign((size_t) n_tokens, 0);
++                st.tok_n_routes.assign((size_t) n_tokens, 0);
++                st.tok_routes.assign((size_t) (n_tokens * SKV_MAX_ROUTE), -1);
++                st.stats.last_n_fired = 0;
++                bool any_cand_prefill = false;
++
++                for (int64_t t = 0; t < n_tokens; ++t) {
++                    const float * src_row = get_src_row(t);
++                    center_and_l2_normalize_row(src_row, mc, st.q_mid_buf.data(), d, 1.0f, sh.normalize_mid);
++                    const float * qe = sh.has_ent ? (st.q_ent_buf.data() + t * dg) : nullptr;
++                    const float * qr = sh.has_rel ? (st.q_rel_buf.data() + t * dr) : nullptr;
++                    float * out_vec = is_mlp_io ? (st.pending_delta.data() + t * d) : (host_rows + t * row_stride_floats);
++
++                    int32_t nf = 0;
++                    skv_stats sst = {};
++                    const int rc = skv_step(
++                            sh.eng, st.sess, &sh.params,
++                            qe, qr, st.q_mid_buf.data(),
++                            0, 1, out_vec, nullptr, nullptr, &nf, &sst, sh.skv_nthreads);
++                    GGML_ASSERT(rc == SKV_OK);
++
++                    st.tok_n_cand[t]   = sst.n_cand;
++                    st.tok_n_routes[t] = skv_session_get_top_entities(
++                            st.sess, st.tok_routes.data() + t * SKV_MAX_ROUTE, sh.top_k_entities);
++                    any_cand_prefill |= (sst.n_cand > 0);
++
++                    st.stats.total_steps++;
++                    st.stats.total_fired     += (uint64_t) nf;
++                    st.stats.total_ns_stage1 += (uint64_t) sst.ns_stage1;
++                    st.stats.total_ns_stage2 += (uint64_t) sst.ns_stage2;
++                    st.stats.total_ns_stage3 += (uint64_t) sst.ns_stage3;
++                    st.stats.last_n_fired    += nf;
++
++                    if (nf > 0) {
++                        any_fired_layer = true;
++                        if (is_mlp_io) {
++                            st.pending_tok_fired[t] = 1;
++                        }
++                    }
++                    if (t == n_tokens - 1) {
++                        st.stats.last_route_ent   = sst.route_ent;
++                        st.stats.last_route_score = sst.route_score;
++                        st.stats.last_rel_best    = sst.rel_best;
++                        st.stats.last_rel_open    = sst.rel_open;
++                        st.b1_active              = (sst.n_cand > 0);
++                    }
++                }
++                if (!any_cand_prefill) {
++                    st.prefill_skip_mem = true;
++                }
++            } else {
++                int64_t final_routes[SKV_MAX_ROUTE];
++                const int32_t final_nr = skv_session_get_top_entities(
++                        st.sess, final_routes, sh.top_k_entities);
++
++                for (int64_t t = 0; t < n_tokens; ++t) {
++                    if (st.tok_n_cand[t] == 0) {
++                        continue;
++                    }
++                    const float * src_row = get_src_row(t);
++                    center_and_l2_normalize_row(src_row, mc, st.q_mid_buf.data(), d, 1.0f, sh.normalize_mid);
++                    const float * qr = sh.has_rel ? (st.q_rel_buf.data() + t * dr) : nullptr;
++                    float * out_vec = is_mlp_io ? (st.pending_delta.data() + t * d) : (host_rows + t * row_stride_floats);
++
++                    const int32_t nr_t = st.tok_n_routes[t];
++                    const int64_t * rt = st.tok_routes.data() + t * SKV_MAX_ROUTE;
++                    bool same_routes = (nr_t == final_nr);
++                    for (int32_t k = 0; same_routes && k < nr_t; ++k) {
++                        if (rt[k] != final_routes[k]) same_routes = false;
++                    }
++
++                    int32_t nf = 0;
++                    skv_stats sst = {};
++                    if (same_routes) {
++                        const int rc = skv_step(
++                                sh.eng, st.sess, &sh.params,
++                                nullptr, qr, st.q_mid_buf.data(),
++                                r, 1, out_vec, nullptr, nullptr, &nf, &sst, 1);
++                        GGML_ASSERT(rc == SKV_OK);
++                    } else {
++                        skv_session_reset(st.scratch_sess);
++                        skv_session_set_top_k_entities(st.scratch_sess, std::max(1, nr_t));
++                        skv_session_allow(st.scratch_sess, rt, nr_t, SKV_ALLOW_ONLY);
++                        skv_params p_tmp = sh.params;
++                        p_tmp.route        = SKV_ROUTE_TOPK;
++                        p_tmp.route_latest = 1;
++                        p_tmp.tau_e        = -1e9f;
++                        p_tmp.tau_c1       = -3.0f;
++                        p_tmp.ent_margin   = 0.0f;
++                        const float * qe = sh.has_ent ? (st.q_ent_buf.data() + t * dg) : nullptr;
++                        const int rc = skv_step(
++                                sh.eng, st.scratch_sess, &p_tmp,
++                                qe, qr, st.q_mid_buf.data(),
++                                r, 1, out_vec, nullptr, nullptr, &nf, &sst, 1);
++                        GGML_ASSERT(rc == SKV_OK);
++                    }
++
++                    st.stats.total_steps++;
++                    st.stats.total_fired     += (uint64_t) nf;
++                    st.stats.total_ns_stage2 += (uint64_t) sst.ns_stage2;
++                    st.stats.total_ns_stage3 += (uint64_t) sst.ns_stage3;
++                    st.stats.last_n_fired    += nf;
++                    if (nf > 0) {
++                        any_fired_layer = true;
++                        if (is_mlp_io) {
++                            st.pending_tok_fired[t] = 1;
++                        }
++                    }
++                }
++            }
++
++            if (any_fired_layer) {
++                if (is_mlp_io) {
++                    st.pending_layer_ready[il] = 1;
++                    st.pending_layer_il = il;
++                } else {
++                    out_modified_inplace = true;
++                }
++            }
++        }
++    }
++    return true;
++}
++#endif
++
++void llama_adapter_skv::on_layer(int il, ggml_tensor * dst) {
++#ifdef LLAMA_USE_SKV
++    if (!pimpl->shard || !dst || dst->type != GGML_TYPE_F32) {
++        return;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    const int32_t d = pimpl->shard->n_embd;
++    const int64_t n_tokens = dst->ne[1];
++    GGML_ASSERT(dst->ne[0] == d);
++    GGML_ASSERT((dst->nb[1] % sizeof(float)) == 0);
++
++    bool modified = false;
++    pimpl->process_layer_host(
++            il, static_cast<float *>(dst->data),
++            n_tokens, (int64_t) (dst->nb[1] / sizeof(float)),
++            /*is_mlp_io=*/false, modified);
++
++    const auto t1 = std::chrono::steady_clock::now();
++    pimpl->stats.total_ns_hook += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++#else
++    (void) il; (void) dst;
++#endif
++}
++
++bool llama_adapter_skv::eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
++#ifdef LLAMA_USE_SKV
++    auto * self = static_cast<llama_adapter_skv *>(user_data);
++    auto & st   = *self->pimpl;
++    const bool user_want = st.user_cb_eval ? st.user_cb_eval(t, ask, st.user_cb_data) : false;
++
++    if (!st.shard || !t || t->type != GGML_TYPE_F32) {
++        return ask ? user_want : true;
++    }
++
++    const llama_skv_shard & sh = *st.shard;
++    const char * name = t->name;
++    int32_t il = -1;
++    int kind = 0; // 1 = l_out, 2 = ffn_norm, 3 = ffn_out
++
++    if (sh.hook_point == LLAMA_SKV_HOOK_MLP_IO) {
++        if (std::strncmp(name, "ffn_norm-", 9) == 0 && parse_layer_suffix(name + 9, il)) {
++            kind = 2;
++        } else if (std::strncmp(name, "hc_mixed-", 9) == 0 && parse_layer_suffix(name + 9, il)) {
++            // Hyper-Connection models (e.g. qwen4exp) emit two hc_mixed-{il} nodes per layer:
++            // the 1st is attn_mix.cur (pre-attention) and the 2nd is ffn_mix.cur (pre-FFN/MoE).
++            if (il >= 0 && il < (int32_t) st.attn_hc_mixed_ptr.size()) {
++                if (st.attn_hc_mixed_ptr[il] == nullptr) {
++                    st.attn_hc_mixed_ptr[il] = t;
++                } else if (st.attn_hc_mixed_ptr[il] != t) {
++                    kind = 2;
++                }
++            }
++        } else if (std::strncmp(name, "ffn_out-", 8) == 0 && parse_layer_suffix(name + 8, il)) {
++            kind = 3;
++        }
++    } else {
++        if (std::strncmp(name, "l_out-", 6) == 0 && parse_layer_suffix(name + 6, il)) {
++            kind = 1;
++        }
++    }
++
++    if (kind == 0) {
++        return ask ? user_want : true;
++    }
++
++    const int64_t n_tokens = t->ne[1];
++    const bool is_decode = (n_tokens == 1);
++
++    auto wants_this_tensor = [&]() -> bool {
++        if (st.lex_enforce && st.lex_closed) {
++            return false;
++        }
++        if (kind == 3) {
++            // ffn_out-{il}: ONLY hook if ffn_norm-{il} actually fired rows!
++            return il >= 0 && il < (int32_t) st.pending_layer_ready.size() && st.pending_layer_ready[il] != 0;
++        }
++        // kind == 1 (l_out) or kind == 2 (ffn_norm)
++        const bool is_ent = sh.has_ent && il >= sh.ent_layer_start && il <= sh.ent_layer_end;
++        const bool is_rel = sh.has_rel && il == sh.rel_layer;
++        const bool is_mem = il >= sh.mem_layer_start && il <= sh.mem_layer_end;
++        if (!is_ent && !is_rel && !is_mem) {
++            return false;
++        }
++        if (is_decode) {
++            const bool need_ent = is_ent && !sh.decode_lock_entity;
++            const bool need_rel = is_rel && !(sh.has_ext_rel && sh.rel_trigger == 1);
++            const bool need_mem = is_mem && st.b1_active;
++            return need_ent || need_rel || need_mem;
++        } else {
++            if (is_mem && st.prefill_skip_mem) {
++                return false;
++            }
++            return true;
++        }
++    };
++
++    const bool skv_want = wants_this_tensor();
++    if (ask) {
++        return skv_want || user_want;
++    }
++    if (!skv_want) {
++        return true;
++    }
++
++    const auto t0 = std::chrono::steady_clock::now();
++    st.stats.total_cb_syncs++;
++
++    const int32_t d = sh.n_embd;
++    GGML_ASSERT(t->ne[0] == d);
++    const bool is_host = (t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer));
++    const size_t row_bytes = (size_t) d * sizeof(float);
++
++    if (kind == 3) {
++        // Additive injection of pending_delta into ffn_out-{il} ONLY on rows that fired!
++        st.pending_layer_ready[il] = 0;
++        if (is_host) {
++            for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                if (!st.pending_tok_fired[tok]) continue;
++                float * dst_row = reinterpret_cast<float *>(static_cast<char *>(t->data) + tok * t->nb[1]);
++                const float * del = st.pending_delta.data() + tok * d;
++                for (int32_t j = 0; j < d; ++j) {
++                    dst_row[j] += del[j];
++                }
++            }
++        } else {
++            float * buf = st.ensure_pinned((size_t) d);
++            for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                if (!st.pending_tok_fired[tok]) continue;
++                const size_t off = (size_t) tok * t->nb[1];
++                ggml_backend_tensor_get(t, buf, off, row_bytes);
++                st.stats.total_bytes_d2h += row_bytes;
++                const float * del = st.pending_delta.data() + tok * d;
++                for (int32_t j = 0; j < d; ++j) {
++                    buf[j] += del[j];
++                }
++                ggml_backend_tensor_set(t, buf, off, row_bytes);
++                st.stats.total_bytes_h2d += row_bytes;
++            }
++        }
++    } else {
++        // kind == 1 (l_out) or kind == 2 (ffn_norm)
++        const bool is_mlp_io = (kind == 2);
++        const bool is_mem_gt0 = (il > sh.mem_layer_start && il <= sh.mem_layer_end);
++        bool modified = false;
++
++        if (is_host) {
++            GGML_ASSERT((t->nb[1] % sizeof(float)) == 0);
++            st.process_layer_host(
++                    il, static_cast<float *>(t->data),
++                    n_tokens, (int64_t) (t->nb[1] / sizeof(float)),
++                    is_mlp_io, modified);
++        } else {
++            // Fast path: during prefill for r > 0 (mem layers after L12), ONLY copy rows with tok_n_cand[t] > 0!
++            if (n_tokens > 1 && is_mem_gt0 && !st.tok_n_cand.empty()) {
++                float * buf = st.ensure_pinned((size_t) n_tokens * (size_t) d);
++                for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                    if (st.tok_n_cand[tok] > 0) {
++                        ggml_backend_tensor_get(t, buf + tok * d, (size_t) tok * t->nb[1], row_bytes);
++                        st.stats.total_bytes_d2h += row_bytes;
++                    }
++                }
++                st.process_layer_host(il, buf, n_tokens, d, is_mlp_io, modified);
++                if (modified && !is_mlp_io) {
++                    for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                        if (st.tok_n_cand[tok] > 0) {
++                            ggml_backend_tensor_set(t, buf + tok * d, (size_t) tok * t->nb[1], row_bytes);
++                            st.stats.total_bytes_h2d += row_bytes;
++                        }
++                    }
++                }
++            } else if (n_tokens > 1 && is_mlp_io && sh.has_ext_rel && sh.rel_trigger == 1 &&
++                       il == sh.rel_layer && !(sh.has_ent && il >= sh.ent_layer_start && il <= sh.ent_layer_end)) {
++                // Only decision tokens needed for RelGate when not an entity layer
++                float * buf = st.ensure_pinned((size_t) n_tokens * (size_t) d);
++                for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                    if (tok < (int64_t) st.cur_is_dec.size() && st.cur_is_dec[tok]) {
++                        ggml_backend_tensor_get(t, buf + tok * d, (size_t) tok * t->nb[1], row_bytes);
++                        st.stats.total_bytes_d2h += row_bytes;
++                    }
++                }
++                st.process_layer_host(il, buf, n_tokens, d, is_mlp_io, modified);
++            } else {
++                const size_t total_bytes = (size_t) n_tokens * row_bytes;
++                float * buf = st.ensure_pinned((size_t) n_tokens * (size_t) d);
++                if (t->nb[1] == row_bytes) {
++                    ggml_backend_tensor_get(t, buf, 0, total_bytes);
++                } else {
++                    for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                        ggml_backend_tensor_get(t, buf + tok * d, (size_t) tok * t->nb[1], row_bytes);
++                    }
++                }
++                st.stats.total_bytes_d2h += total_bytes;
++
++                st.process_layer_host(il, buf, n_tokens, d, is_mlp_io, modified);
++
++                if (modified && !is_mlp_io) {
++                    if (t->nb[1] == row_bytes) {
++                        ggml_backend_tensor_set(t, buf, 0, total_bytes);
++                    } else {
++                        for (int64_t tok = 0; tok < n_tokens; ++tok) {
++                            ggml_backend_tensor_set(t, buf + tok * d, (size_t) tok * t->nb[1], row_bytes);
++                        }
++                    }
++                    st.stats.total_bytes_h2d += total_bytes;
++                }
++            }
++        }
++    }
++
++    const auto t1 = std::chrono::steady_clock::now();
++    st.stats.total_ns_hook += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++    return true;
++#else
++    (void) t; (void) ask; (void) user_data;
++    return true;
++#endif
++}
+diff --git a/src/llama-skv.h b/src/llama-skv.h
+new file mode 100644
+index 000000000..bd8f1c179
+--- /dev/null
++++ b/src/llama-skv.h
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include "llama.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++struct llama_model;
++
++struct llama_adapter_skv {
++    llama_adapter_skv();
++    ~llama_adapter_skv();
++
++    llama_adapter_skv(const llama_adapter_skv &) = delete;
++    llama_adapter_skv & operator=(const llama_adapter_skv &) = delete;
++
++    static llama_skv_shard * load_shard(const llama_model & model, const llama_skv_config * cfg);
++    static void              free_shard(llama_skv_shard * shard);
++
++    void set_backend_info(bool has_gpu, ggml_backend_buffer_type_t pinned_host_buft);
++    void set_user_eval_callback(ggml_backend_sched_eval_callback cb, void * user_data);
++
++    bool apply(const llama_model & model, const llama_skv_config * cfg);
++    bool attach_shard(const llama_model & model, llama_skv_shard * shard);
++    void clear();
++
++    bool is_active() const;
++    bool uses_graph_custom_op() const;
++    uint64_t generation() const { return graph_gen; }
++
++    bool needs_cb_restore() const;
++    void clear_cb_restore();
++
++    ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int il);
++
++    void begin_ubatch(int64_t n_tokens, const llama_token * tokens);
++    bool needs_eval_callback(int64_t n_tokens);
++    static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
++
++    bool set_allowed_entities(const int64_t * ent_ids, int32_t n_allowed, bool enforce);
++    bool set_recal(const char * recal_path);
++
++    void reset_session();
++    bool begin_turn(bool carry_if_empty);
++    void get_stats(llama_skv_stats * out) const;
++    void reset_stats();
++
++    void on_layer(int il, ggml_tensor * dst);
++
++private:
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++    uint64_t graph_gen = 0;
++};
++
++using llama_adapter_skv_ptr = std::unique_ptr<llama_adapter_skv>;

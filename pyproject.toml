@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skv-nm"
+version = "2.0.0"
+description = "SKV-NM: External Sparse Key-Value Neural Memory C99/Python engine, 6-axis evaluator, CPU/CUDA llama.cpp patch, and publication figure suite"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "William Jacobs" }]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+figures = ["matplotlib>=3.8"]
+torch = ["torch>=2.0"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+skv-eval = "skv_eval.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["skv_eval"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "packages/skv-engine/tests/python"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true

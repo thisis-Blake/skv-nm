@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use SKV-NM (skv-nm, skv-engine, skv-eval, or the llama.cpp integration), please cite the preprint below."
+type: software
+title: "SKV-NM: External Sparse Key-Value Neural Memory for Frozen Language Models"
+version: 2.0.0
+date-released: 2026-12-29
+license: MIT
+repository-code: "https://github.com/thisis-Blake/skv-nm"
+authors:
+  - family-names: Jacobs
+    given-names: William
+keywords:
+  - sparse key-value neural memory
+  - model editing
+  - continual learning
+  - frozen language models
+  - external memory
+  - llama.cpp
+  - gguf
+preferred-citation:
+  type: article
+  title: "SKV-NM: External Sparse Key-Value Neural Memory for Frozen Language Models"
+  authors:
+    - family-names: Jacobs
+      given-names: William
+  year: 2026
+  month: 12
+  doi: "10.5281/zenodo.25769942"
+  url: "https://doi.org/10.5281/zenodo.25769942"
+  notes: "Zenodo preprint (PDF also included in paper/skv-neural-memory-paper.pdf)"
